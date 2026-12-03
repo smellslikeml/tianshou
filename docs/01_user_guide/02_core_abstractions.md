@@ -104,18 +104,75 @@ During collection, the Collector ...
 5. manages episode boundaries and reset logic,
 6. collects statistics such as episode returns, lengths, and collection speed.
 
-### Hooks and Extensibility
-
-The Collector supports customization through hooks that can be triggered at different points in the collection process:
-- **step hooks**: called after each environment step
-- **episode done hooks**: called when episodes complete
-
-These hooks enable custom logging, curriculum learning, or other dynamic behaviors during data collection.
-
 ### Vectorized Environments
 
-The Collector seamlessly handles vectorized environments, where multiple environment instances run in parallel. 
-This significantly speeds up data collection while maintaining correct episode boundaries and statistics for each environment instance.
+Like EnvPool, vector environments return `info` as a dictionary of columns on both
+`reset` and `step`. For example, if workers 2 and 0 reply in that order with
+`{"score": 3, "won": True}` and `{}`, the columns are:
+
+```python
+info["env_id"]  # array([2, 0])
+info["score"]   # array([3, 0])
+info["won"]     # array([True, False])
+```
+
+Tianshou stacks the worker dictionaries once with `Batch.stack`. Missing values
+use the existing defaults: zero for numbers, `False` for booleans and `None` for
+objects. These are indistinguishable from reported values. A field absent from
+all workers may be omitted. Keep shapes and types stable across calls.
+
+Both collectors require a full initial reset with one row per worker. This is
+different from EnvPool's native asynchronous mode with `0 < batch_size < num_envs`,
+which may return only part of the initial batch. `AsyncCollector` matches later
+replies to the original observations and actions by worker ID, even across calls
+to `collect`. A complete batch of replies can exceed the requested count.
+
+### Episode Boundaries
+
+The collector stores the **terminal** observation and info, then resets a finished
+worker **before its next action**. If collection stops, no new episode starts
+until that worker is selected again. The next policy input uses the reset data
+for that worker and the last step data for the others. For example, if only the
+first worker finishes, replay may contain `obs_next=[1, 1]` while the policy
+receives `obs=[0, 1]`.
+
+- `collect(...)` continues the current trajectories. Its `gym_reset_kwargs` apply
+  to resets performed during that call.
+- `reset_env()` and `collect(..., reset_before_collect=True)` keep replay. If an
+  episode is unfinished in replay, continue it or call `reset()` to discard it.
+- `reset_buffer(keep_statistics=True)` clears stored transitions, but the current
+  episode's length and return continue until the worker finishes or is reset.
+- After a lost step or failed hook, reset before collecting again. A failed
+  replay write or episode annotation requires discarding incomplete data. If
+  only the subsequent environment reset failed, complete episodes can be kept.
+
+Online training resumes a live collector after prefill. Evaluation uses separate
+environments and replay. Each evaluation runs `test_fn` before resetting the test
+workers, so the first observation reflects current normalization statistics.
+
+### Hooks and Statistics
+
+Register hooks on a synchronous `Collector` with dedicated empty replay and
+`stack_num=1`. Return `None` to observe, or a dictionary of numeric or boolean
+NumPy arrays. Unlike optional info, training targets may not be missing. Keep the
+field names, dtypes and per-row shapes fixed, even after clearing replay.
+
+| Hook | Contract | Replay field |
+| --- | --- | --- |
+| `on_step_hook` | One extra row per active worker. The input snapshots the worker IDs, actions, rewards and termination flags. The distribution is read-only. | `policy.step` |
+| `StepHookAddActionDistribution()` | A step hook for categorical probabilities or normal parameters. Requires policy sampling, not random actions. | `policy.step.probs` or `policy.step.loc` and `policy.step.scale` |
+| `on_episode_done_hook` | One scalar per transition. Requires `n_episode` and non-cached replay large enough for each worker's complete episode. | `policy.episode` |
+
+```python
+collector = Collector(policy, env, on_step_hook=lambda step: {"teacher": step.act})
+collector.collect(n_step=collector.env_num, reset_before_collect=True)
+targets = collector.buffer[:].policy.step.teacher
+```
+
+Episode hooks read replay, not a second copy of the trajectory. Keep `obs_next`
+in replay if a hook needs the real terminal observation. Ordinary episode
+statistics do not require an entire episode to fit in replay. Custom statistics
+callbacks receive borrowed inputs; copy any columns you need to retain.
 
 ## Trainer
 

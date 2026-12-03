@@ -1,5 +1,20 @@
 # Unreleased
 
+**Breaking changes:**
+* Vector environments return info columns on both `reset` and `step`, like EnvPool.
+  Use `info["score"][i]` instead of `info[i]["score"]`; the worker is `info["env_id"][i]`.
+  Missing metadata uses the existing `Batch.stack` defaults.
+* Collectors reset finished workers before their next action, not at the end of
+  collection. `reset_env()` and `reset_before_collect=True` preserve replay and
+  reject unfinished stored episodes. Use `reset()` to explicitly discard replay.
+  Training continues live prefill. Evaluation requires separate environments and replay.
+* Use `Collector` instead of `BaseCollector`. Pass hooks at construction with dedicated,
+  unstacked replay. Step hooks take `StepHookInput` and return extra columns under
+  `policy.step`, including distribution parameters. Episode hooks write scalar
+  columns under `policy.episode` and require synchronous `n_episode` collection.
+* `CollectStats.update_at_step_batch` receives the distribution separately.
+  `update_at_episode_done` receives the lengths and returns for completed episodes.
+
 **Enhancements:**
 * `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
 
@@ -52,6 +67,11 @@
 * Clear stale sampling priorities when resetting `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer`.
 * `data.collector`:
   * Fix `EpisodeRolloutHookMerged` rejecting non-overlapping hook output keys as duplicates.
+  * Preserve terminal data and policy-owned recurrent states across partial resets.
+  * Match out-of-order replies to their original actions across collections.
+  * Count steps and episodes independently of custom callbacks and replay capacity.
+  * Record one row of action standard deviations per synchronous policy sample.
+* Evaluation now uses the current normalization statistics for its first observation.
 * `ShmemVectorEnv` and `SubprocVectorEnv(share_memory=True)` now preserve earlier observations
   across steps and resets, including nested arrays and arrays of different shapes across workers (#1281).
 * Atari and VizDoom examples now preserve the observation channel when `frames_stack=1`,

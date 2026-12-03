@@ -3,11 +3,12 @@ from typing import cast
 import numpy as np
 import pytest
 import torch
-from torch.distributions import Categorical, Normal
+from torch.distributions import Categorical, Independent, Normal
 
 from tianshou.algorithm.algorithm_base import TrainingStats, TrainingStatsWrapper
 from tianshou.data import Batch, CollectStats
-from tianshou.data.collector import CollectStepBatchProtocol, get_stddev_from_dist
+from tianshou.data.collector import get_stddev_from_dist
+from tianshou.data.types import RolloutBatchProtocol
 
 
 class DummyTrainingStatsWrapper(TrainingStatsWrapper):
@@ -71,7 +72,7 @@ class TestStats:
         dist: torch.distributions.Distribution,
     ) -> None:
         step_batch = cast(
-            CollectStepBatchProtocol,
+            RolloutBatchProtocol,
             Batch(
                 info={},
                 obs=np.array([1, 2, 3]),
@@ -80,15 +81,34 @@ class TestStats:
                 rew=np.array(1.0),
                 done=np.array(False),
                 terminated=np.array(False),
-                dist=dist,
             ).to_at_least_2d(),
         )
         stats = CollectStats()
         for _ in range(10):
-            stats.update_at_step_batch(step_batch)
+            stats.update_at_step_batch(step_batch, dist)
         stats.refresh_all_sequence_stats()
         assert stats.n_collected_steps == 10
         assert stats.pred_dist_std_array is not None
         assert np.allclose(stats.pred_dist_std_array, get_stddev_from_dist(dist))
         assert stats.pred_dist_std_array_stat is not None
         assert stats.pred_dist_std_array_stat[0].mean == get_stddev_from_dist(dist)[0].item()
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "dist,expected",
+        (
+            (Categorical(probs=torch.tensor([0.5, 0.5])), [0.5]),
+            (Categorical(probs=torch.tensor([[0.5, 0.5], [0.8, 0.2]])), [[0.5], [0.4]]),
+            (
+                Categorical(probs=torch.tensor([[[0.5, 0.5], [0.8, 0.2], [1.0, 0.0]]])),
+                [[[0.5], [0.4], [0.0]]],
+            ),
+            (
+                Independent(Categorical(probs=torch.tensor([[[0.5, 0.5], [0.8, 0.2]]])), 1),
+                [[[0.5], [0.4]]],
+            ),
+            (Normal(torch.zeros(3), torch.ones(3)), [1, 1, 1]),
+        ),
+    )
+    def test_get_stddev_from_dist(dist: torch.distributions.Distribution, expected: list) -> None:
+        np.testing.assert_allclose(get_stddev_from_dist(dist), expected)

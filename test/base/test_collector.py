@@ -1,9 +1,12 @@
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, cast
+from unittest.mock import Mock
 
 import gymnasium as gym
 import numpy as np
 import pytest
+import torch
 import tqdm
 
 import tianshou.data.collector as collector_module
@@ -19,21 +22,17 @@ from tianshou.data import (
     ReplayBuffer,
     VectorReplayBuffer,
 )
-from tianshou.data.batch import BatchProtocol
+from tianshou.data.batch import BatchProtocol, TArr
+from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.collector import (
-    CollectActionBatchProtocol,
-    EpisodeBatchProtocol,
     EpisodeRolloutHookMCReturn,
     EpisodeRolloutHookMerged,
-    StepHook,
+    StepHookAddActionDistribution,
+    StepHookInput,
 )
 from tianshou.data.types import ObsBatchProtocol, RolloutBatchProtocol
-from tianshou.env import DummyVectorEnv, SubprocVectorEnv
-
-try:
-    import envpool
-except ImportError:
-    envpool = None
+from tianshou.env import BaseVectorEnv, DummyVectorEnv, SubprocVectorEnv, VectorEnvNormObs
+from tianshou.trainer import OfflineTrainerParams, OffPolicyTrainer, OffPolicyTrainerParams
 
 
 class MaxActionPolicy(Policy):
@@ -93,6 +92,219 @@ def collector_with_single_env() -> Collector[CollectStats]:
     return collector
 
 
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_collect_reset_preserves_complete_episodes(collector_cls: type[Collector]) -> None:
+    collector = collector_cls(MaxActionPolicy(), DummyVectorEnv([lambda: MoveToRightEnv(3)]))
+    for _ in range(2):
+        collector.collect(n_episode=1, reset_before_collect=True)
+    np.testing.assert_array_equal(np.asarray(collector.buffer[:].obs)[:, 0], [0, 1, 2, 0, 1, 2])
+
+    collector.collect(n_step=2)
+    with pytest.raises(ValueError, match="unfinished"):
+        collector.collect(n_step=1, reset_before_collect=True)
+    assert len(collector.buffer) == 8
+    np.testing.assert_array_equal(collector.collect(n_step=1).lens, [3])
+    collector.reset()
+    assert len(collector.buffer) == 0
+
+
+def test_reset_with_cache_only() -> None:
+    buffer = CachedReplayBuffer(ReplayBuffer(0), 1, 4)
+    collector = Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(3), buffer)
+    collector.collect(n_step=1, reset_before_collect=True)
+    with pytest.raises(ValueError, match="unfinished"):
+        collector.reset_env()
+    np.testing.assert_array_equal(collector.collect(n_episode=1).lens, [3])
+
+
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_failed_step_requires_reset(collector_cls: type[Collector]) -> None:
+    class Env(MoveToRightEnv):
+        def step(self, action: int | np.ndarray) -> tuple:
+            result = super().step(action)
+            if self.steps == 1:
+                raise RuntimeError("lost result")
+            return result
+
+    collector = collector_cls(MaxActionPolicy(), DummyVectorEnv([lambda: Env(3)]))
+    with pytest.raises(RuntimeError, match="lost result"):
+        collector.collect(n_step=1, reset_before_collect=True)
+    with pytest.raises(ValueError, match="reset"):
+        collector.collect(n_step=1)
+    collector.collect(n_step=1, reset_before_collect=True)
+    np.testing.assert_array_equal(np.asarray(collector.buffer[:].obs_next), [[1]])
+
+
+def test_reset_after_on_policy_update() -> None:
+    class Env(MoveToRightEnv):
+        def _get_reward(self) -> int:
+            return 1
+
+    collector = Collector[CollectStats](MaxActionPolicy(), DummyVectorEnv([lambda: Env(3)] * 2))
+    collector.reset()
+    collector.collect(n_step=4)
+    collector.reset_buffer(keep_statistics=True)
+
+    # Only worker 0 completes its interrupted episode. Worker 1 has counters but no rows.
+    first = collector.collect(n_episode=1)
+    assert first.n_collected_steps == 1
+    np.testing.assert_array_equal(first.lens, [3])
+    np.testing.assert_array_equal(first.returns, [3])
+
+    collector.reset_env()
+    assert len(collector.buffer) == 1
+    second = collector.collect(n_episode=2)
+    np.testing.assert_array_equal(second.lens, [3, 3])
+    np.testing.assert_array_equal(second.returns, [3, 3])
+
+
+def test_trainer_resumes_only_live_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    class CustomStats(CollectStats):
+        def update_at_episode_done(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def update_at_step_batch(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    class Env(MoveToRightEnv):
+        def step(self, action: int | np.ndarray) -> tuple:
+            obs, rew, terminated, truncated, info = super().step(action)
+            if terminated:
+                info["event"] = "terminal"
+            return obs, rew, terminated, truncated, info
+
+    policy = MaxActionPolicy()
+    env = Env(3)
+    env.action_space = gym.spaces.Discrete(1, start=1)
+    train = Collector(policy, env, collect_stats_class=CustomStats)
+    train.collect(n_step=2, random=True, reset_before_collect=True)
+    other = Collector[CollectStats](policy, MoveToRightEnv(3), train.buffer)
+    with pytest.raises(ValueError, match="unfinished"):
+        OffPolicyTrainer(Mock(), OffPolicyTrainerParams(training_collector=other)).reset()
+
+    trainer = OffPolicyTrainer(
+        Mock(),
+        OffPolicyTrainerParams(training_collector=train, collection_step_num_env_steps=1),
+    )
+    trainer.reset()
+    stats = trainer._collect_training_data()
+    assert (stats.n_collected_steps, stats.n_collected_episodes) == (1, 1)
+    np.testing.assert_array_equal(stats.lens, [3])
+    np.testing.assert_array_equal(stats.returns, [1])
+    assert train.buffer[:].info.event.tolist() == [None, None, "terminal"]
+    monkeypatch.setattr(env, "_get_reward", lambda: np.nan)
+    with pytest.raises(MalformedBufferError):
+        trainer._collect_training_data()
+
+
+def test_trainer_evaluates_consecutive_episodes() -> None:
+    class Env(MoveToRightEnv):
+        episode = 0
+
+        def reset(self, *args: Any, **kwargs: Any) -> tuple:
+            self.episode += 1
+            return super().reset(*args, **kwargs)
+
+        def _get_reward(self) -> int:
+            return self.episode
+
+    worker = Env(2)
+    train_env = VectorEnvNormObs(DummyVectorEnv([lambda: MoveToRightEnv(3)]))
+    test_env = VectorEnvNormObs(DummyVectorEnv([lambda: worker]), update_obs_rms=False)
+    test_env.set_obs_rms(train_env.get_obs_rms())
+    test = Collector[CollectStats](MaxActionPolicy(), test_env)
+    test.collect(n_step=1, reset_before_collect=True)
+    before_test: list[int] = []
+    trainer = OffPolicyTrainer(
+        Mock(),
+        OffPolicyTrainerParams(
+            training_collector=Collector(MaxActionPolicy(), train_env),
+            test_collector=test,
+            collection_step_num_env_steps=1,
+            test_fn=lambda epoch, step: before_test.append(worker.episode),
+        ),
+    )
+    trainer.reset()
+    np.testing.assert_array_equal(test.buffer[:].rew, [2, 2])
+    trainer._collect_training_data()
+    trainer._collect_test_episodes()
+    assert before_test == [1, 2]
+    assert worker.episode == 3
+    np.testing.assert_array_equal(test.buffer[:].rew, [3, 3])
+    # The train reset and step shifted the mean from 0 to 0.5 between evaluations.
+    np.testing.assert_allclose(np.asarray(test.buffer[:].obs)[0], [-1.0], atol=1e-5)
+
+
+def test_training_and_evaluation_require_independent_resources() -> None:
+    worker = MoveToRightEnv(3)
+    train = Collector[CollectStats](
+        MaxActionPolicy(), worker, on_episode_done_hook=EpisodeRolloutHookMCReturn()
+    )
+    same_buffer = Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(1), train.buffer)
+    train.collect(n_episode=1, reset_before_collect=True)
+    shared_envs: list[gym.Env | BaseVectorEnv] = [worker, train.env]
+    for env in shared_envs:
+        same_env = Collector[CollectStats](MaxActionPolicy(), env)
+        with pytest.raises(ValueError, match="environments"):
+            OffPolicyTrainerParams(training_collector=train, test_collector=same_env)
+    with pytest.raises(ValueError, match="buffers"):
+        OffPolicyTrainerParams(training_collector=train, test_collector=same_buffer)
+    with pytest.raises(ValueError, match="offline"):
+        OfflineTrainerParams(buffer=train.buffer, test_collector=same_buffer)
+    np.testing.assert_allclose(train.buffer[:].policy.episode.mc_return_to_go, [0.99**2, 0.99, 1])
+
+
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+@pytest.mark.parametrize("tensor", [True, False])
+def test_partial_reset_owns_only_next_inputs(collector_cls: type[Collector], tensor: bool) -> None:
+    initial = torch.ones(1, 1)
+    seen: list = []
+
+    class Recurrent(MaxActionPolicy):
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            if state is not None:
+                seen.append(state.hidden.tolist())
+            shape = (len(batch), 1)
+            hidden = initial.expand(shape) if tensor else np.broadcast_to(initial.numpy(), shape)
+            return Batch(act=np.ones(len(batch)), state=Batch(hidden=hidden))
+
+    short = MoveToRightEnv(1)
+    collector = collector_cls(
+        Recurrent(), DummyVectorEnv([lambda: short, lambda: MoveToRightEnv(3)])
+    )
+    collector.collect(n_step=2, reset_before_collect=True)
+    assert short.terminated  # No reset until the next action is requested.
+    collector.collect(n_step=2)
+    assert seen == [[[0.0], [1.0]]]
+    assert initial.item() == 1.0
+    data = collector.buffer[:]
+    np.testing.assert_array_equal(np.asarray(data.obs_next)[:, 0], [1, 1, 1, 2])
+    np.testing.assert_array_equal(data.policy.hidden_state.hidden, np.ones((4, 1)))
+
+
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_reset_uses_the_next_requests_options(collector_cls: type[Collector]) -> None:
+    worker = MoveToRightEnv(3)
+    collector = collector_cls(MaxActionPolicy(), worker)
+    collector.collect(n_episode=1, reset_before_collect=True)
+    assert worker.terminated
+    stats = collector.collect(n_step=1, gym_reset_kwargs={"options": {"state": 2}})
+    np.testing.assert_array_equal(stats.lens, [1])
+    np.testing.assert_array_equal(np.asarray(collector.buffer[:].obs)[:, 0], [0, 1, 2, 2])
+
+
+@pytest.mark.parametrize("ids", [[0], [0, 0], [1, 2]])
+def test_first_reset_requires_each_worker_once(
+    ids: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = DummyVectorEnv([lambda: MoveToRightEnv(3)] * 2)
+    monkeypatch.setattr(env, "reset", lambda: (np.zeros((len(ids), 1)), {"env_id": np.array(ids)}))
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    with pytest.raises(ValueError, match="one row per environment"):
+        collector.reset()
+    assert not collector.is_initialized
+
+
 def test_collector() -> None:
     env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [2, 3, 4, 5]]
 
@@ -133,11 +345,7 @@ def test_collector() -> None:
     assert np.allclose(c_single_env.buffer.rew, rews)
     # At this point, the buffer contains obs 0 -> 1 -> 0
 
-    # At start we have 3 entries in the buffer
-    # We collect 3 episodes, in addition to the transitions we have collected before
-    # 0 -> 1 -> 0 -> 0 (reset at collection start) -> 1 -> done (0) -> 1 -> done(0)
-    # obs_next: 1 -> 2 -> 1 -> 1 (reset at collection start) -> 2 -> 1 -> 2 -> 1 -> 2
-    # In total, we will have 3 + 6 = 9 entries in the buffer
+    # Finish the partial episode and collect two more, without resetting in between.
     c_single_env.collect(n_episode=3)
     assert len(c_single_env.buffer) == 8
     assert np.allclose(c_single_env.buffer.obs[:10, 0], [0, 1, 0, 1, 0, 1, 0, 1, 0, 0])
@@ -310,7 +518,9 @@ class TestAsyncCollector:
         n_episode = 2
         result_c1 = c1.collect(n_episode=n_episode, reset_before_collect=True)
         assert result_c1.n_collected_episodes >= n_episode
-        result_c2 = c1.collect(n_episode=n_episode, reset_before_collect=True)
+        # An async batch can leave other workers mid-episode. Explicitly discard it.
+        c1.reset()
+        result_c2 = c1.collect(n_episode=n_episode)
         assert result_c2.n_collected_episodes >= n_episode
 
     def test_enough_episodes_and_correct_obs_indices_and_obs_next_iterative_collection_cycles_n_episode(
@@ -925,22 +1135,81 @@ def test_collector_with_atari_setting() -> None:
         )
 
 
-@pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
-def test_collector_envpool_gym_reset_return_info() -> None:
-    envs = envpool.make_gymnasium("Pendulum-v1", num_envs=4, gym_reset_return_info=True)
-    policy = MaxActionPolicy(action_shape=(len(envs), 1))
-
-    c0 = Collector[CollectStats](
-        policy,
-        envs,
-        VectorReplayBuffer(len(envs) * 10, len(envs)),
-        exploration_noise=True,
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_collector_envpool_gym_reset_return_info(collector_cls: type[Collector]) -> None:
+    envpool = pytest.importorskip("envpool")
+    envs = envpool.make_gymnasium(
+        "Pendulum-v1", num_envs=4, gym_reset_return_info=True, max_episode_steps=2
     )
-    c0.reset()
-    c0.collect(n_step=8)
-    env_ids = np.zeros(len(envs) * 10)
-    env_ids[[0, 1, 10, 11, 20, 21, 30, 31]] = [0, 0, 1, 1, 2, 2, 3, 3]
-    assert np.allclose(c0.buffer.info["env_id"], env_ids)
+    policy = MaxActionPolicy(action_shape=(len(envs), 1))
+    collector = collector_cls(policy, envs, exploration_noise=True)
+    try:
+        collector.reset()
+        stats = collector.collect(n_step=12)
+        np.testing.assert_array_equal(stats.lens, [2] * 4)
+        data = collector.buffer[:]
+        np.testing.assert_array_equal(data.info.env_id, np.repeat(np.arange(4), 3))
+        np.testing.assert_array_equal(data.truncated, np.tile([False, True, False], 4))
+    finally:
+        collector.close()
+
+
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_completed_workers_keep_their_own_data(
+    monkeypatch: pytest.MonkeyPatch, collector_cls: type[Collector]
+) -> None:
+    class Worker(gym.Env):
+        action_space = gym.spaces.Discrete(32)
+        observation_space = gym.spaces.MultiDiscrete([3, 4])
+
+        def __init__(self, i: int) -> None:
+            self.i = i
+            self.t = i + 1
+
+        def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
+            assert self.t == self.i + 1  # No duplicate resets or interrupting idle workers.
+            self.t = 0
+            return np.array([self.i, 0]), {"start": True}
+
+        def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
+            assert action == 10 * self.i + self.t
+            self.t += 1
+            done = self.t == self.i + 1
+            info = {"end": {"score": self.t, "name": "end"}} if done else {}
+            return np.array([self.i, self.t]), float(action), done, False, info
+
+    class CheckInput(MaxActionPolicy):
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            ids, t = np.asarray(batch.obs).T
+            np.testing.assert_array_equal(batch.info.env_id, ids)
+            np.testing.assert_array_equal(batch.info.get("start", np.zeros_like(t)), t == 0)
+            np.testing.assert_array_equal(np.zeros_like(t) if state is None else state, t)
+            if "end" in batch.info:
+                assert not batch.info.end.score.any()
+            return Batch(act=10 * ids + t + 0.25, state=t + 1)
+
+        def map_action(self, act: TArr) -> np.ndarray:
+            return np.asarray(act, dtype=int)
+
+    asynchronous = collector_cls is AsyncCollector
+    env = DummyVectorEnv([partial(Worker, i) for i in range(3)], wait_num=2 if asynchronous else 3)
+    if asynchronous:
+        # Reverse the first two completions, leaving one in flight across calls.
+        monkeypatch.setattr(env.worker_class, "wait", lambda workers, n, timeout: workers[:n][::-1])
+    collector = collector_cls(CheckInput(env.action_space[0]), env, VectorReplayBuffer(12, 3))
+    collector.reset()
+    collector.collect(n_step=6)
+    if not asynchronous:
+        collector.collect(n_episode=2)
+    collector.collect(n_step=9)
+    data = collector.buffer[:]
+    ids, t = np.asarray(data.obs).T
+    np.testing.assert_array_equal(data.info.env_id, ids)
+    np.testing.assert_array_equal(data.act, 10 * ids + t + 0.25)
+    np.testing.assert_array_equal(np.asarray(data.obs_next)[:, 1], t + 1)
+    np.testing.assert_array_equal(data.info.end.score, np.where(data.done, t + 1, 0))
+    assert data.info.end.name.tolist() == ["end" if done else None for done in data.done]
+    assert "start" not in data.info
 
 
 def test_collector_with_vector_env() -> None:
@@ -984,40 +1253,335 @@ def test_async_collector_with_vector_env() -> None:
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
 
 
-class StepHookAddFieldToBatch(StepHook):
-    def __call__(
-        self,
-        action_batch: CollectActionBatchProtocol,
-        rollout_batch: RolloutBatchProtocol,
-    ) -> None:
-        rollout_batch.set_array_at_key(np.array([1]), "added_by_hook")
+def test_action_distribution_stats_follow_collected_steps() -> None:
+    scales = torch.empty(2)
+
+    class PolicyWithDist(MaxActionPolicy):
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            ids = torch.as_tensor(batch.info.env_id)
+            scale = scales[: len(ids)].copy_(ids + 1.0)
+            return Batch(act=np.ones(len(ids)), dist=torch.distributions.Normal(0.0, scale))
+
+    env = DummyVectorEnv([lambda: MoveToRightEnv(2), lambda: MoveToRightEnv(3)])
+    collector = Collector[CollectStats](
+        PolicyWithDist(), env, VectorReplayBuffer(12, 2, stack_num=2)
+    )
+    stats = collector.collect(n_episode=2, reset_before_collect=True)
+    assert stats.n_collected_steps == 5
+    assert stats.pred_dist_std_array is not None
+    np.testing.assert_array_equal(stats.pred_dist_std_array, [[1], [2], [1], [2], [2]])
+    assert stats.pred_dist_std_array_stat is not None
+    assert stats.pred_dist_std_array_stat[0].mean == pytest.approx(1.6)
 
 
 class TestCollectStatsAndHooks:
     @staticmethod
-    def test_on_step_hook(collector_with_single_env: Collector) -> None:
-        collector_with_single_env.set_on_step_hook(StepHookAddFieldToBatch())
-        collect_stats = collector_with_single_env.collect(n_step=3)
-        assert collect_stats.n_collected_steps == 3
-        # a was added by the hook
-        assert np.array_equal(
-            collector_with_single_env.buffer[:].added_by_hook,
-            np.array([1, 1, 1]),
+    def test_action_distribution_is_stored_per_worker() -> None:
+        probs = torch.tensor([[0.8, 0.2], [0.35, 0.65]])
+        dist: torch.distributions.Distribution = torch.distributions.Categorical(probs=probs)
+
+        class PolicyWithDist(MaxActionPolicy):
+            def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+                return Batch(act=np.ones(2), dist=dist)
+
+        collector = Collector[CollectStats](
+            PolicyWithDist(),
+            DummyVectorEnv([lambda: MoveToRightEnv(3)] * 2),
+            on_step_hook=StepHookAddActionDistribution(),
+            raise_on_nan_in_buffer=True,
         )
+        with pytest.raises(ValueError, match="random"):
+            collector.collect(n_step=2, random=True, reset_before_collect=True)
+        assert not collector.is_initialized
+        collector.collect(n_step=2, reset_before_collect=True)
+        with pytest.raises(ValueError, match="random"):
+            collector.collect(n_step=2, random=True)
+        dist = torch.distributions.Normal(torch.zeros(2), torch.ones(2))
+        with pytest.raises(ValueError, match="same fields"):
+            collector.collect(n_step=2)
+        np.testing.assert_allclose(collector.buffer[:].policy.step.probs, probs.numpy())
 
     @staticmethod
-    def test_episode_mc_hook(collector_with_single_env: Collector) -> None:
-        collector_with_single_env.set_on_episode_done_hook(EpisodeRolloutHookMCReturn())
-        collector_with_single_env.collect(n_episode=1)
-        collected_batch = collector_with_single_env.buffer[:]
-        return_to_go = collected_batch.get(EpisodeRolloutHookMCReturn.MC_RETURN_TO_GO_KEY)
-        full_return = collected_batch.get(EpisodeRolloutHookMCReturn.FULL_EPISODE_MC_RETURN_KEY)
+    def test_recording_requires_a_distribution() -> None:
+        env = MoveToRightEnv(3)
+        collector = Collector[CollectStats](
+            MaxActionPolicy(), env, on_step_hook=StepHookAddActionDistribution()
+        )
+        with pytest.raises(ValueError, match="distribution"):
+            collector.collect(n_step=1, reset_before_collect=True)
+        assert env.steps == len(collector.buffer) == 0
+
+    @staticmethod
+    def test_episode_hook_requires_complete_collection() -> None:
+        env = DummyVectorEnv([lambda: MoveToRightEnv(3)] * 2)
+        collector = Collector[CollectStats](
+            MaxActionPolicy(), env, on_episode_done_hook=EpisodeRolloutHookMCReturn()
+        )
+        collector.reset()
+        with pytest.raises(ValueError, match="n_episode"):
+            collector.collect(n_step=4)
+        assert collector.is_initialized
+        assert len(collector.buffer) == 0
+        collector.collect(n_episode=2)
+        expected = [0.99**2, 0.99, 1.0] * 2
+        np.testing.assert_allclose(collector.buffer[:].policy.episode.mc_return_to_go, expected)
+        collector.reset_buffer()
+        with pytest.raises(ValueError, match="replay"):
+            Collector(MaxActionPolicy(), env, collector.buffer)
+
+    @staticmethod
+    @pytest.mark.parametrize("hook_first", [True, False])
+    def test_hook_rejects_sharing_replay_before_stepping(hook_first: bool) -> None:
+        buffer = VectorReplayBuffer(10, 1)
+        writer = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(2),
+            buffer,
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        plain = Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(2), buffer)
+        first, second = (writer, plain) if hook_first else (plain, writer)
+        first.collect(n_episode=1, reset_before_collect=True)
+        with pytest.raises(ValueError, match="replay"):
+            second.collect(n_episode=1, reset_before_collect=True)
+        assert not second.is_initialized
+        assert len(buffer) == 2
+        if hook_first:
+            np.testing.assert_allclose(buffer[:].policy.episode.mc_return_to_go, [0.99, 1])
+
+    @staticmethod
+    def test_hook_setup_rejects_unsupported_replay_and_async() -> None:
+        env = DummyVectorEnv([lambda: MoveToRightEnv(2)])
+        policy = MaxActionPolicy()
+        with pytest.raises(ValueError, match="stack_num"):
+            Collector(policy, env, ReplayBuffer(10, stack_num=2), on_step_hook=lambda _: None)
+        with pytest.raises(ValueError, match="synchronous"):
+            AsyncCollector(policy, env, on_step_hook=lambda _: None)
+        with pytest.raises(ValueError, match="non-cached"):
+            Collector(
+                policy,
+                env,
+                CachedReplayBuffer(ReplayBuffer(3), 1, 2),
+                on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+            )
+
+    @staticmethod
+    def test_failed_step_hook_does_not_resume_stale_inputs() -> None:
+        hook = Mock(side_effect=[RuntimeError("bad step"), None])
+        train = Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(3), on_step_hook=hook)
+        with pytest.raises(RuntimeError, match="bad step"):
+            train.collect(n_step=1, reset_before_collect=True)
+        assert not train.is_initialized
+        OffPolicyTrainer(Mock(), OffPolicyTrainerParams(training_collector=train)).reset()
+        train.collect(n_step=1)
+        np.testing.assert_array_equal(np.asarray(train.buffer[:].obs_next), [[1]])
+
+    @staticmethod
+    @pytest.mark.parametrize("record", [True, False])
+    def test_failed_reset_preserves_completed_hook_data(record: bool) -> None:
+        class FailsOnce(MoveToRightEnv):
+            resets = 0
+
+            def reset(self, *args: Any, **kwargs: Any) -> tuple:
+                self.resets += 1
+                if self.resets == 2:
+                    raise RuntimeError("reset failed")
+                return super().reset(*args, **kwargs)
+
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            FailsOnce(2),
+            on_episode_done_hook=EpisodeRolloutHookMCReturn() if record else lambda _: None,
+        )
+        collector.collect(n_episode=1, reset_before_collect=True)
+        with pytest.raises(RuntimeError, match="reset failed"):
+            collector.collect(n_episode=1)
+        assert not collector.is_initialized
+        OffPolicyTrainer(Mock(), OffPolicyTrainerParams(training_collector=collector)).reset()
+        assert len(collector.buffer) == 2
+        collector.collect(n_episode=1)
+        assert len(collector.buffer) == 4
+        if record:
+            np.testing.assert_allclose(
+                collector.buffer[:].policy.episode.mc_return_to_go, [0.99, 1] * 2
+            )
+
+    @staticmethod
+    def test_episode_hook_full_lap_and_late_info() -> None:
+        class LateInfo(MoveToRightEnv):
+            def step(self, action: np.ndarray | int) -> tuple:
+                obs, rew, terminated, truncated, info = super().step(action)
+                if self.size == 3:
+                    info["late"] = True
+                return obs, rew, terminated, truncated, info
+
+        env = LateInfo(1)
+        buffer = VectorReplayBuffer(3, 1)
+        collector = Collector[CollectStats](
+            MaxActionPolicy(need_state=False),
+            env,
+            buffer,
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        collector.collect(n_episode=1, reset_before_collect=True)
+        np.testing.assert_array_equal(buffer.buffers[0][:].policy.episode.mc_return_to_go, [1.0])
+
+        env.size = 3
+        collector.collect(n_episode=1)
+        episode = buffer[:]
+        np.testing.assert_array_equal(episode.info.late, True)
+        np.testing.assert_allclose(episode.policy.episode.mc_return_to_go, [0.99**2, 0.99, 1.0])
+
+    @staticmethod
+    def test_episode_hook_checks_lengths_before_writing() -> None:
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(2),
+            on_episode_done_hook=Mock(
+                side_effect=[
+                    {"valid": np.ones(2), "short": np.array([1.0])},
+                    {"valid": np.ones(2)},
+                ]
+            ),
+        )
+        with pytest.raises(ValueError, match="short"):
+            collector.collect(n_episode=1, reset_before_collect=True)
+        assert "episode" not in collector.buffer[:].policy
+        assert not collector.is_initialized
+        with pytest.raises(ValueError, match="reset"):
+            collector.collect(n_episode=1)
+        with pytest.raises(ValueError, match="Incomplete replay write"):
+            collector.reset_env()
+        collector.reset()
+        collector.collect(n_episode=1)
+        np.testing.assert_array_equal(collector.buffer[:].policy.episode.valid, [1, 1])
+
+    @staticmethod
+    @pytest.mark.parametrize("episode", [True, False])
+    @pytest.mark.parametrize("observer_first", [True, False])
+    def test_hooks_require_consistent_fields(episode: bool, observer_first: bool) -> None:
+        outputs = [None, {"target": np.ones(1)}]
+        hook = Mock(side_effect=outputs if observer_first else outputs[::-1])
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(1),
+            on_episode_done_hook=hook if episode else None,
+            on_step_hook=None if episode else hook,
+        )
+        collector.collect(n_episode=1, reset_before_collect=True)
+        with pytest.raises(ValueError, match="same fields"):
+            collector.collect(n_episode=1)
+        if episode:
+            with pytest.raises(ValueError, match="Incomplete replay write"):
+                collector.reset_env()
+        else:
+            assert len(collector.buffer) == 1
+            collector.reset_env()
+
+    @staticmethod
+    @pytest.mark.parametrize("reset", [True, False])
+    def test_episode_hook_rejects_lossy_cast_even_after_reset(reset: bool) -> None:
+        values = iter([np.array([1]), np.array([0.75])])
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(1),
+            on_episode_done_hook=lambda _: {"target": next(values)},
+        )
+        collector.collect(n_episode=1, reset_before_collect=True)
+        if reset:
+            collector.reset()
+        with pytest.raises(ValueError, match="dtypes"):
+            collector.collect(n_episode=1)
+        with pytest.raises(ValueError, match="Incomplete replay write"):
+            collector.reset_env()
+
+    @staticmethod
+    def test_step_hook_cannot_overwrite_policy_data() -> None:
+        class PolicyWithStep(MaxActionPolicy):
+            def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+                return Batch(act=np.ones(1), policy=Batch(step=np.array([3])))
+
+        env = MoveToRightEnv(1)
+        collector = Collector[CollectStats](
+            PolicyWithStep(), env, on_step_hook=lambda step: {"target": step.rew}
+        )
+        with pytest.raises(ValueError, match="reserved"):
+            collector.collect(n_step=1, reset_before_collect=True)
+        assert env.steps == len(collector.buffer) == 0
+
+    @staticmethod
+    def test_step_hook_rejects_broadcast_before_writing() -> None:
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            DummyVectorEnv([lambda: MoveToRightEnv(2)] * 3),
+            on_step_hook=lambda _: {"teacher": np.array([7.0])},
+        )
+        with pytest.raises(ValueError, match="teacher"):
+            collector.collect(n_step=3, reset_before_collect=True)
+        assert len(collector.buffer) == 0
+
+    @staticmethod
+    @pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+    def test_stats_do_not_require_full_episode_in_replay(collector_cls: type[Collector]) -> None:
+        env = DummyVectorEnv([lambda: MoveToRightEnv(5)])
+        collector = collector_cls(MaxActionPolicy(), env, ReplayBuffer(2))
+        stats = collector.collect(n_episode=1, reset_before_collect=True)
+        np.testing.assert_array_equal(stats.lens, [5])
+        np.testing.assert_array_equal(stats.returns, [1])
+
+    @staticmethod
+    def test_episode_hook_requires_full_episode_in_replay() -> None:
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(5),
+            ReplayBuffer(2),
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        with pytest.raises(ValueError, match="full episode"):
+            collector.collect(n_episode=1, reset_before_collect=True)
+
+    @staticmethod
+    def test_on_step_hook_returns_only_extra_fields() -> None:
+        def hook(step: StepHookInput) -> dict[str, np.ndarray]:
+            step.env_id[:] = 99
+            step.terminated[:] = False
+            step.rew[:] = 7
+            return {"teacher": step.rew}
+
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(3),
+            ReplayBuffer(5),
+            on_step_hook=hook,
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        stats = collector.collect(n_episode=1, reset_before_collect=True)
+        assert stats.n_collected_steps == 3
+        batch = collector.buffer[:]
+        np.testing.assert_array_equal(batch.policy.step.teacher, [7, 7, 7])
+        np.testing.assert_array_equal(batch.info.env_id, [0, 0, 0])
+        np.testing.assert_array_equal(batch.terminated, [False, False, True])
+        np.testing.assert_array_equal(batch.rew, [0, 0, 1])
+        np.testing.assert_allclose(batch.policy.episode.mc_return_to_go, [0.99**2, 0.99, 1])
+
+    @staticmethod
+    def test_episode_mc_hook() -> None:
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(5),
+            ReplayBuffer(5),
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        collector.collect(n_episode=1, reset_before_collect=True)
+        collected_batch = collector.buffer[:]
+        return_to_go = collected_batch.policy.episode.mc_return_to_go
+        full_return = collected_batch.policy.episode.full_episode_mc_return
         assert np.array_equal(return_to_go, episode_mc_return_to_go(collected_batch.rew))
         assert np.array_equal(full_return, np.ones(5) * return_to_go[0])
 
     @staticmethod
     def test_merged_episode_hooks_combine_non_overlapping_results() -> None:
-        episode_batch = cast(EpisodeBatchProtocol, Batch())
+        episode_batch = cast(RolloutBatchProtocol, Batch())
         first_value = np.array([1.0])
         second_value = np.array([2.0])
 
@@ -1035,14 +1599,14 @@ class TestCollectStatsAndHooks:
 
     @staticmethod
     def test_merged_episode_hooks_reject_overlapping_results() -> None:
-        episode_batch = cast(EpisodeBatchProtocol, Batch())
+        episode_batch = cast(RolloutBatchProtocol, Batch())
         calls: list[str] = []
 
-        def first_hook(episode_batch: EpisodeBatchProtocol) -> dict[str, np.ndarray]:
+        def first_hook(episode_batch: RolloutBatchProtocol) -> dict[str, np.ndarray]:
             calls.append("first")
             return {"shared": np.array([1.0])}
 
-        def second_hook(episode_batch: EpisodeBatchProtocol) -> dict[str, np.ndarray]:
+        def second_hook(episode_batch: RolloutBatchProtocol) -> dict[str, np.ndarray]:
             calls.append("second")
             return {"shared": np.array([2.0])}
 

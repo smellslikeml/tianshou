@@ -29,12 +29,10 @@ from tianshou.data.collector import (
     AsyncCollector,
     CollectStats,
     CollectStatsBase,
-    BaseCollector,
 )
 
 __all__ = [
     "AsyncCollector",
-    "BaseCollector",
     "Batch",
     "CachedReplayBuffer",
     "CollectStats",

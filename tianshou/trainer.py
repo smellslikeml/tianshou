@@ -56,15 +56,15 @@ from tianshou.algorithm.algorithm_base import (
 )
 from tianshou.data import (
     AsyncCollector,
+    Collector,
     CollectStats,
+    CollectStatsBase,
     EpochStats,
     InfoStats,
     ReplayBuffer,
     SequenceSummaryStats,
     TimingStats,
 )
-from tianshou.data.buffer.buffer_base import MalformedBufferError
-from tianshou.data.collector import BaseCollector, CollectStatsBase
 from tianshou.utils import (
     BaseLogger,
     LazyLogger,
@@ -113,7 +113,7 @@ class TrainerParams(ToStringMixin):
     See :attr:`max_epochs` for an explanation of epoch semantics.
     """
 
-    test_collector: BaseCollector | None = None
+    test_collector: Collector | None = None
     """
     the collector to use for test episode collection (test steps); if None, perform no test steps.
     """
@@ -225,6 +225,8 @@ class TrainerParams(ToStringMixin):
                     "save_best_fn is set while test steps are disabled (test_collector is None)"
                 )
         else:
+            if isinstance(self.test_collector, AsyncCollector):
+                raise ValueError("Evaluation requires synchronous collection.")
             if self.test_step_num_episodes < 1:
                 raise ValueError(
                     "test_step_num_episodes must be positive if test steps are enabled "
@@ -234,7 +236,7 @@ class TrainerParams(ToStringMixin):
 
 @dataclass(kw_only=True)
 class OnlineTrainerParams(TrainerParams):
-    training_collector: BaseCollector
+    training_collector: Collector
     """
     the collector with which to gather new data for training in each training step
     """
@@ -289,6 +291,11 @@ class OnlineTrainerParams(TrainerParams):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.test_collector is not None:
+            if self.test_collector.shares_env(self.training_collector):
+                raise ValueError("Training and evaluation require separate environments.")
+            if self.test_collector.buffer is self.training_collector.buffer:
+                raise ValueError("Training and evaluation require separate replay buffers.")
         if count_none(self.collection_step_num_env_steps, self.collection_step_num_episodes) != 1:
             raise ValueError(
                 "Exactly one of {collection_step_num_env_steps, collection_step_num_episodes} must be set"
@@ -344,6 +351,11 @@ class OfflineTrainerParams(TrainerParams):
     """
     the number of environment steps/transitions to sample from the buffer for a gradient update.
     """
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.test_collector is not None and self.test_collector.buffer is self.buffer:
+            raise ValueError("Evaluation cannot overwrite the offline training buffer.")
 
 
 TTrainerParams = TypeVar("TTrainerParams", bound=TrainerParams)
@@ -426,20 +438,14 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
             disable=not self.params.show_progress,
         )
 
-    def _reset_collectors(self, reset_buffer: bool = False) -> None:
-        if self.params.test_collector is not None:
-            self.params.test_collector.reset(reset_buffer=reset_buffer)
-
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         """Initializes the training process.
 
-        :param reset_collectors: whether to reset the collectors prior to starting the training process.
-            Specifically, this will reset the environments in the collectors (starting new episodes),
-            and the statistics stored in the collector. Whether the contained buffers will be reset/cleared
-            is determined by the `reset_buffer` parameter.
-        :param reset_collector_buffers: whether, for the case where the collectors are reset, to reset/clear the
-            contained buffers as well.
-            This has no effect if `reset_collectors` is False.
+        :param reset_collectors: initialize training if needed and restart collector
+            statistics. An initialized training collector continues its live trajectories.
+            Each evaluation starts fresh with its own replay.
+        :param reset_collector_buffers: also discard training replay and restart its
+            environments. Ignored if ``reset_collectors`` is False.
         """
         TraceLogger.log(log, lambda: "Trainer reset")
         self._env_step = 0
@@ -456,13 +462,9 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._start_time = time.time()
 
-        if reset_collectors:
-            self._reset_collectors(reset_buffer=reset_collector_buffers)
-
-        # make an initial test step to determine the initial best model
         if self.params.test_collector is not None:
-            assert self.params.test_step_num_episodes is not None
-            assert not isinstance(self.params.test_collector, AsyncCollector)  # Issue 700
+            if reset_collectors:
+                self.params.test_collector.reset_stat()
             self._test_step(force_update_best=True, log_msg_prefix="Initial test step")
 
         self._stop_fn_flag = False
@@ -659,9 +661,10 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
     ) -> CollectStats:
         assert self.params.test_collector is not None
         collector = self.params.test_collector
-        collector.reset(reset_stats=False)
         if self.params.test_fn:
             self.params.test_fn(self._epoch, self._env_step)
+        # Normalize the first observation with this evaluation's running statistics.
+        collector.reset(reset_stats=False)
         result = collector.collect(n_episode=self.params.test_step_num_episodes)
         if self.params.multi_agent_return_reduction:
             rew = self.params.multi_agent_return_reduction(result.returns)
@@ -758,13 +761,11 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
     ) -> InfoStats:
         """Runs the training process with the configuration given at construction.
 
-        :param reset_collectors: whether to reset the collectors prior to starting the training process.
-            Specifically, this will reset the environments in the collectors (starting new episodes),
-            and the statistics stored in the collector. Whether the contained buffers will be reset/cleared
-            is determined by the `reset_buffer` parameter.
-        :param reset_collector_buffers: whether, for the case where the collectors are reset, to reset/clear the
-            contained buffers as well.
-            This has no effect if `reset_collectors` is False.
+        :param reset_collectors: initialize training if needed and restart collector
+            statistics. An initialized training collector continues its live trajectories.
+            Each evaluation starts fresh with its own replay.
+        :param reset_collector_buffers: also discard training replay and restart its
+            environments. Ignored if ``reset_collectors`` is False.
         """
         self.reset(
             reset_collectors=reset_collectors,
@@ -853,11 +854,13 @@ class OnlineTrainer(
         the total number of episodes collected in the environment
         """
 
-    def _reset_collectors(self, reset_buffer: bool = False) -> None:
-        super()._reset_collectors(reset_buffer=reset_buffer)
-        self.params.training_collector.reset(reset_buffer=reset_buffer)
-
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
+        if reset_collectors:
+            collector = self.params.training_collector
+            if reset_collector_buffers or not collector.is_initialized:
+                collector.reset(reset_buffer=reset_collector_buffers)
+            else:
+                collector.reset_stat()
         super().reset(
             reset_collectors=reset_collectors,
             reset_collector_buffers=reset_collector_buffers,
@@ -941,7 +944,8 @@ class OnlineTrainer(
         if self.params.training_fn:
             self.params.training_fn(self._epoch, self._env_step)
 
-        collect_stats = self.params.training_collector.collect(
+        collector = self.params.training_collector
+        collect_stats = collector.collect(
             n_step=self.params.collection_step_num_env_steps,
             n_episode=self.params.collection_step_num_episodes,
         )
@@ -950,17 +954,8 @@ class OnlineTrainer(
             lambda: f"Collected {collect_stats.n_collected_steps} steps, {collect_stats.n_collected_episodes} episodes",
         )
 
-        if self.params.training_collector.buffer.hasnull():
-            from tianshou.data.collector import EpisodeRolloutHook
-            from tianshou.env import DummyVectorEnv
-
-            raise MalformedBufferError(
-                f"Encountered NaNs in buffer after {self._env_step} steps."
-                f"Such errors are usually caused by either a bug in the environment or by "
-                f"problematic implementations {EpisodeRolloutHook.__class__.__name__}. "
-                f"For debugging such issues it is recommended to run the training in a single process, "
-                f"e.g., by using {DummyVectorEnv.__class__.__name__}.",
-            )
+        if not collector.raise_on_nan_in_buffer:
+            collector.validate_training_data()
 
         if collect_stats.n_collected_episodes > 0:
             assert collect_stats.returns_stat is not None  # for mypy

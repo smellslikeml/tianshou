@@ -34,8 +34,7 @@ from tianshou.algorithm.modelfree.iqn import IQNPolicy
 from tianshou.algorithm.modelfree.redq import REDQPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
-from tianshou.data import ReplayBuffer, VectorReplayBuffer
-from tianshou.data.collector import BaseCollector
+from tianshou.data import Collector, ReplayBuffer, VectorReplayBuffer
 from tianshou.highlevel.config import (
     OffPolicyTrainingConfig,
     OnPolicyTrainingConfig,
@@ -125,7 +124,7 @@ class AlgorithmFactory(ABC, ToStringMixin, Generic[TTrainingConfig]):
         algorithm: Algorithm,
         envs: Environments,
         reset_collectors: bool = True,
-    ) -> tuple[BaseCollector, BaseCollector]:
+    ) -> tuple[Collector, Collector]:
         """
         Creates the collectors for training and test environments.
 

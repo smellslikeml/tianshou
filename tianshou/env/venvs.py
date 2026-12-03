@@ -5,6 +5,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from tianshou.data.batch import Batch
 from tianshou.env.utils import ENV_TYPE, gym_new_venv_step_type
 from tianshou.env.worker import (
     DummyEnvWorker,
@@ -33,6 +34,13 @@ def _stack_observations(observations: Sequence[Any]) -> np.ndarray:
         return result
 
 
+def _stack_info(infos: Sequence[dict], ids: Sequence[int] | np.ndarray) -> dict[str, Any]:
+    """Stack worker metadata once, in reply order, without mutating worker dictionaries."""
+    info: Batch = Batch.stack(infos)
+    info.env_id = np.array(ids, dtype=int)
+    return info.to_dict()
+
+
 class BaseVectorEnv:
     """Base class for vectorized environments.
 
@@ -53,9 +61,10 @@ class BaseVectorEnv:
 
         envs.seed(2)  # which is equal to the next line
         envs.seed([2, 3, 4, 5, 6, 7, 8, 9])  # set specific seed for each env
-        obs = envs.reset()  # reset all environments
-        obs = envs.reset([0, 5, 7])  # reset 3 specific environments
-        obs, rew, done, info = envs.step([1] * 8)  # step synchronously
+        obs, info = envs.reset()  # reset all environments
+        obs, info = envs.reset([0, 5, 7])  # reset 3 specific environments
+        obs, rew, terminated, truncated, info = envs.step([1] * 8)
+        ids = info["env_id"]  # worker for each row
         envs.render()  # render all environments
         envs.close()  # close all environments
 
@@ -201,20 +210,22 @@ class BaseVectorEnv:
             )
             assert i in self.ready_id, f"Can only interact with ready environments {self.ready_id}."
 
-    # TODO: for now, has to be kept in sync with reset in EnvPoolMixin
-    #  In particular, can't rename env_id to env_ids
     def reset(
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Reset the state of some envs and return initial observations.
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Return observations and info columns for the requested workers, in order.
 
-        If id is None, reset the state of all the environments and return
-        initial observations, otherwise reset the specific environments with
-        the given id, either an int or a list.
+        A full reset discards any outstanding async replies.
         """
         self._assert_is_not_closed()
+        if env_id is None and self.waiting_conn:
+            for worker in self.waiting_conn:
+                worker.recv()
+            self.ready_id.extend(self.waiting_id)
+            self.waiting_conn.clear()
+            self.waiting_id.clear()
         env_id = self._wrap_id(env_id)
         if self.is_async:
             self._assert_id(env_id)
@@ -222,60 +233,25 @@ class BaseVectorEnv:
         # send(None) == reset() in worker
         for id in env_id:
             self.workers[id].send(None, **kwargs)
-        ret_list = [self.workers[id].recv() for id in env_id]
-
-        assert (
-            isinstance(ret_list[0], tuple | list)
-            and len(ret_list[0]) == 2
-            and isinstance(ret_list[0][1], dict)
-        ), "The environment does not adhere to the Gymnasium's API."
-
-        obs_list = [r[0] for r in ret_list]
-
-        if isinstance(obs_list[0], tuple):  # type: ignore
+        results = [self.workers[i].recv() for i in env_id]
+        obs_list, infos = zip(*results, strict=True)
+        if isinstance(obs_list[0], tuple):
             raise TypeError(
                 "Tuple observation space is not supported. ",
                 "Please change it to array or dict space",
             )
-        return _stack_observations(obs_list), np.array([r[1] for r in ret_list])
+        return _stack_observations(obs_list), _stack_info(infos, env_id)
 
     def step(
         self,
         action: np.ndarray | torch.Tensor | None,
         id: int | list[int] | np.ndarray | None = None,
     ) -> gym_new_venv_step_type:
-        """Run one timestep of some environments' dynamics.
+        """Return observations, rewards, termination flags, truncation flags and info columns.
 
-        If id is None, run one timestep of all the environments` dynamics;
-        otherwise run one timestep for some environments with given id,  either
-        an int or a list. When the end of episode is reached, you are
-        responsible for calling reset(id) to reset this environment`s state.
-
-        Accept a batch of action and return a tuple (batch_obs, batch_rew,
-        batch_done, batch_info) in numpy format.
-
-        :param numpy.ndarray action: a batch of action provided by the agent.
-            If the venv is async, the action can be None, which will result
-            in all arrays in the returned tuple being empty.
-
-        :return: A tuple consisting of either:
-
-            * ``obs`` a numpy.ndarray, the agent's observation of current environments
-            * ``rew`` a numpy.ndarray, the amount of rewards returned after \
-                previous actions
-            * ``terminated`` a numpy.ndarray, whether these episodes have been \
-                terminated
-            * ``truncated`` a numpy.ndarray, whether these episodes have been truncated
-            * ``info`` a numpy.ndarray, contains auxiliary diagnostic \
-                information (helpful for debugging, and sometimes learning)
-
-        For the async simulation:
-
-        Provide the given action to the environments. The action sequence
-        should correspond to the ``id`` argument, and the ``id`` argument
-        should be a subset of the ``env_id`` in the last returned ``info``
-        (initially they are env_ids of all the environments). If action is
-        None, fetch unfinished step() calls instead.
+        Each row corresponds to the worker at the same position in ``info["env_id"]``.
+        Reset finished workers before stepping them again. In async mode, pass
+        ``action=None`` to receive previously submitted steps.
         """
         self._assert_is_not_closed()
         id = self._wrap_id(id)
@@ -285,11 +261,7 @@ class BaseVectorEnv:
             assert len(action) == len(id)
             for i, j in enumerate(id):
                 self.workers[j].send(action[i])
-            result = []
-            for j in id:
-                env_return = self.workers[j].recv()
-                env_return[-1]["env_id"] = j
-                result.append(env_return)
+            completed = list(id)
         else:
             if action is not None:
                 self._assert_id(id)
@@ -302,24 +274,21 @@ class BaseVectorEnv:
             ready_conns: list[EnvWorker] = []
             while not ready_conns:
                 ready_conns = self.worker_class.wait(self.waiting_conn, self.wait_num, self.timeout)
-            result = []
-            for conn in ready_conns:
-                waiting_index = self.waiting_conn.index(conn)
-                self.waiting_conn.pop(waiting_index)
-                env_id = self.waiting_id.pop(waiting_index)
-                # env_return can be (obs, reward, done, info) or
-                # (obs, reward, terminated, truncated, info)
-                env_return = conn.recv()
-                env_return[-1]["env_id"] = env_id  # Add `env_id` to info
-                result.append(env_return)
-                self.ready_id.append(env_id)
-        obs_list, rew_list, term_list, trunc_list, info_list = tuple(zip(*result, strict=True))
+            completed = []
+            # Dummy workers can return the waiting list itself.
+            for conn in list(ready_conns):
+                index = self.waiting_conn.index(conn)
+                self.waiting_conn.pop(index)
+                completed.append(self.waiting_id.pop(index))
+            self.ready_id.extend(completed)
+        results = [self.workers[i].recv() for i in completed]
+        obs_list, rew_list, term_list, trunc_list, infos = zip(*results, strict=True)
         return (
             _stack_observations(obs_list),
             np.stack(rew_list),
             np.stack(term_list),
             np.stack(trunc_list),
-            np.stack(info_list),
+            _stack_info(infos, completed),
         )
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
